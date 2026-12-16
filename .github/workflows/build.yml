@@ -1,0 +1,129 @@
+name: Build and Release SnapHost Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set Up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Fetch Android ARM64 Node.js & npm Payload
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/assets /tmp/termux-debs /tmp/termux-root
+
+          # Download Termux Packages index for aarch64 Bionic Node.js LTS
+          curl -fsSL "https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages" -o /tmp/Packages
+          python3 - << 'PY'
+          import os, urllib.request, subprocess
+
+          pkgs = {}
+          with open("/tmp/Packages", "r", encoding="utf-8", errors="ignore") as f:
+              cur = {}
+              for line in f:
+                  line = line.rstrip("\n")
+                  if not line:
+                      if "Package" in cur:
+                          pkgs[cur["Package"]] = cur
+                      cur = {}
+                  elif ": " in line:
+                      k, v = line.split(": ", 1)
+                      cur[k] = v
+              if "Package" in cur:
+                  pkgs[cur["Package"]] = cur
+
+          needed = ["nodejs-lts", "libuv", "c-ares", "libsqlite", "zlib", "openssl", "libicu", "libnghttp2", "libnghttp3", "libngtcp2", "brotli", "libc++"]
+          base_url = "https://packages.termux.dev/apt/termux-main/"
+          for name in needed:
+              if name not in pkgs:
+                  continue
+              fn = pkgs[name]["Filename"]
+              out = f"/tmp/termux-debs/{name}.deb"
+              print(f"Downloading {name}: {base_url}{fn}")
+              urllib.request.urlretrieve(f"{base_url}{fn}", out)
+              subprocess.run(["dpkg-deb", "-x", out, "/tmp/termux-root"], check=True)
+          PY
+
+          NODE_BIN="/tmp/termux-root/data/data/com.termux/files/usr/bin/node"
+          LIB_DIR="/tmp/termux-root/data/data/com.termux/files/usr/lib"
+
+          if [ -f "$NODE_BIN" ]; then
+            cp "$NODE_BIN" app/src/main/jniLibs/arm64-v8a/libnode.so
+            chmod 755 app/src/main/jniLibs/arm64-v8a/libnode.so
+          else
+            echo "Node binary not found in extracted Termux packages" >&2
+            exit 1
+          fi
+
+          # Package companion shared libraries matching Android lib*.so naming into jniLibs/arm64-v8a
+          if [ -d "$LIB_DIR" ]; then
+            find "$LIB_DIR" -maxdepth 1 -name "lib*.so" -exec cp -L {} app/src/main/jniLibs/arm64-v8a/ \; || true
+          fi
+
+          # Fetch pure-JS npm CLI tarball into assets for offline extraction on first boot
+          curl -fsSL "https://registry.npmjs.org/npm/-/npm-10.9.2.tgz" -o app/src/main/assets/npm.tgz
+
+      - name: Decode Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > /tmp/snaphost-release.jks
+            echo "KEYSTORE_FILE=/tmp/snaphost-release.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Make Gradle Wrapper Executable
+        run: chmod +x gradlew
+
+      - name: Build Debug & Signed Release APKs
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleDebug assembleRelease --no-daemon
+
+      - name: Rename Output APKs
+        run: |
+          VERSION="1.0.${{ github.run_number }}"
+          mkdir -p release-apks
+          cp app/build/outputs/apk/debug/app-debug.apk "release-apks/SnapHost-v${VERSION}-debug.apk"
+          cp app/build/outputs/apk/release/app-release.apk "release-apks/SnapHost-v${VERSION}-release-signed.apk"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: snaphost-apks-v1.0.${{ github.run_number }}
+          path: release-apks/*.apk
+
+      - name: Publish Public GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: SnapHost v1.0.${{ github.run_number }}
+          body: |
+            Automated build #${{ github.run_number }} for SnapHost (com.snaphost.pro).
+            - Dual-Mode Localhost Server (Static HTML/CSS/JS + ARM64 Node.js/Vite)
+            - VS Code Mobile Editor powered by Sora Editor
+            - Persistent ForegroundService & In-App GitHub Updater
+          files: |
+            release-apks/SnapHost-v1.0.${{ github.run_number }}-debug.apk
+            release-apks/SnapHost-v1.0.${{ github.run_number }}-release-signed.apk

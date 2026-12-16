@@ -1,0 +1,9 @@
+{
+  "scopeName": "text.html.markdown",
+  "name": "Markdown",
+  "patterns": [
+    { "name": "entity.name.section.markdown", "match": "^#{1,6}\\s+.*$" },
+    { "name": "string.other.markdown", "begin": "`", "end": "`" },
+    { "name": "keyword.operator.markdown", "match": "^\\s*[-*+]\\s+" }
+  ]
+}
